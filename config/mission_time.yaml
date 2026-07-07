@@ -1,0 +1,5 @@
+# Длительности миссий (часы)
+shift: 12
+day: 24
+week: 168
+simulation_hours: 100000   # для расчёта MTTF
