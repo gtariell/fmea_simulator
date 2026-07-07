@@ -16,4 +16,5 @@ __pycache__/
 
 # Выходные данные (графики, логи)
 *.log
+*.pdf
 fmea_results.png

@@ -4,3 +4,4 @@ simpy
 pyyaml
 matplotlib
 tqdm
+reportlab

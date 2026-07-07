@@ -36,3 +36,21 @@ class Ensemble(SafetyMechanism):
     """Мера: ансамбль моделей компьютерного зрения."""
     def __init__(self, models: int = 2):
         super().__init__("Ensemble", rrf=10, success_prob=0.95)
+
+class CyberIsolation(SafetyMechanism):
+    """Изоляция недоверенных доменов: данные из внешней среды проходят через
+    промежуточный фильтр, что предотвращает прямое воздействие на критическую логику."""
+    def __init__(self):
+        super().__init__("CyberIsolation", rrf=500, success_prob=0.998)
+
+class CommandVerification(SafetyMechanism):
+    """Верификация команд: проверка аутентичности и целостности каждой команды
+    перед исполнением (цифровая подпись, временная метка)."""
+    def __init__(self):
+        super().__init__("CommandVerification", rrf=300, success_prob=0.997)
+
+class DataIntegrityCheck(SafetyMechanism):
+    """Контроль целостности данных: проверка контрольных сумм телеметрии,
+    видеопотоков, параметров распознавания."""
+    def __init__(self):
+        super().__init__("DataIntegrity", rrf=200, success_prob=0.995)
