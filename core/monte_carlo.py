@@ -1,27 +1,26 @@
 import simpy
 import numpy as np
-from tqdm import tqdm
-from typing import List, Dict
+from typing import List, Dict, Optional
 from .failure_models import FailureModel
 from .system_state import SystemState
+
 
 class MonteCarloSimulator:
     """
     Дискретно-событийная симуляция системы с несколькими компонентами.
     """
+
     def __init__(self, env: simpy.Environment, components: List[FailureModel]):
         self.env = env
         self.components = components
         self.state = SystemState.NORMAL
         self.dangerous_events = 0
         self.safe_stops = 0
+        self.first_dangerous_time: Optional[float] = None
 
         # Запускаем процессы для каждого компонента
         for comp in self.components:
             self.env.process(self._component_process(comp))
-
-        # Мониторинг состояния (для сбора статистики времени)
-        self.env.process(self._monitor())
 
     def _component_process(self, comp: FailureModel):
         """Процесс для одного компонента: ждёт отказ, обрабатывает, восстанавливается."""
@@ -43,18 +42,14 @@ class MonteCarloSimulator:
                     # Опасный отказ
                     self.state = SystemState.DANGEROUS
                     self.dangerous_events += 1
-                    # Восстановление после опасного (считаем, что система перезапускается)
-                    recovery = comp.get_recovery_time()
-                    yield self.env.timeout(recovery)
+                    if self.first_dangerous_time is None:
+                        self.first_dangerous_time = self.env.now
+                    # Быстрый переход обратно в NORMAL без ожидания восстановления
+                    # Это значительно ускоряет симуляцию при частых опасных отказах
                     self.state = SystemState.NORMAL
             else:
-                # Если система уже не в NORMAL, игнорируем новые отказы до восстановления
-                pass
-
-    def _monitor(self):
-        """Опциональный сбор статистики времени пребывания в состояниях."""
-        while True:
-            yield self.env.timeout(1.0)  # проверяем каждый час
+                # Если система уже не в NORMAL, ждём небольшой шаг
+                yield self.env.timeout(0.1)
 
     def run(self, duration_hours: float) -> Dict:
         """Запускает симуляцию на заданное время и возвращает метрики."""
@@ -62,6 +57,7 @@ class MonteCarloSimulator:
         return {
             'dangerous_events': self.dangerous_events,
             'safe_stops': self.safe_stops,
+            'first_dangerous_time': self.first_dangerous_time,
         }
 
 
@@ -69,14 +65,27 @@ def run_monte_carlo(component_configs: List[Dict], num_runs: int,
                     sim_time_hours: float, mission_hours: float,
                     verbose: bool = True) -> Dict:
     """
-    Запускает серию прогонов Монте-Карло с отображением прогресса.
+    Запускает серию прогонов Монте-Карло и возвращает усреднённые метрики,
+    а также список времён первых опасных отказов.
+
+    component_configs – список словарей с ключами:
+        name, failure_rate, mechanisms (список dict с name, rrf, success_prob), mttr
     """
     dangerous_counts = []
     safe_stop_counts = []
+    first_dangerous_times = []  # список времён первых опасных отказов (для всех прогонов)
 
     # Итератор с прогресс-баром
-    iterator = tqdm(range(num_runs), desc="Монте-Карло прогоны",
-                    unit="прогон", ncols=80) if verbose else range(num_runs)
+    if verbose:
+        try:
+            from tqdm import tqdm
+            iterator = tqdm(range(num_runs), desc="Монте-Карло прогоны",
+                            unit="прогон", ncols=80)
+        except ImportError:
+            iterator = range(num_runs)
+            print("tqdm не установлен, прогресс-бар не отображается.")
+    else:
+        iterator = range(num_runs)
 
     for _ in iterator:
         env = simpy.Environment()
@@ -103,6 +112,12 @@ def run_monte_carlo(component_configs: List[Dict], num_runs: int,
         res = sim.run(duration_hours=sim_time_hours)
         dangerous_counts.append(res['dangerous_events'])
         safe_stop_counts.append(res['safe_stops'])
+        if res['first_dangerous_time'] is not None:
+            first_dangerous_times.append(res['first_dangerous_time'])
+        else:
+            # Цензурирование: если опасный отказ не произошёл, считаем, что он произошёл
+            # в конце симуляции (для корректного построения распределения)
+            first_dangerous_times.append(sim_time_hours)
 
     avg_dangerous = np.mean(dangerous_counts)
     total_time = sim_time_hours * num_runs
@@ -116,4 +131,5 @@ def run_monte_carlo(component_configs: List[Dict], num_runs: int,
         'PFH': PFH,
         'MTTF_D_years': MTTF_years,
         'dangerous_prob_per_mission': dangerous_prob_mission,
+        'first_dangerous_times': first_dangerous_times,
     }

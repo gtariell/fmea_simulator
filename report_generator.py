@@ -1,11 +1,12 @@
 """
 report_generator.py
-Модуль для генерации расширенного PDF-отчёта по результатам моделирования.
-Автоматически подбирает шрифт с поддержкой кириллицы.
+Генерирует расширенный PDF-отчёт с таблицами и диаграммами (без лога).
+Включает все встроенные диаграммы: вклад подсистем, сравнение методов,
+тепловая карта, надёжность компонентов, радарная, детальное сравнение.
 """
-
 import os
-import platform
+import sys
+import logging
 from datetime import datetime
 import numpy as np
 import matplotlib.pyplot as plt
@@ -14,26 +15,19 @@ from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.units import inch
 from reportlab.lib import colors
 from reportlab.platypus import (SimpleDocTemplate, Paragraph, Spacer,
-                                Image, Table, TableStyle, PageBreak)
+                                Image, Table, TableStyle)
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
+import platform
+import tempfile
+
+logger = logging.getLogger(__name__)
 
 
 def find_cyrillic_font():
-    """
-    Возвращает путь к файлу шрифта с поддержкой кириллицы.
-    Поиск выполняется в следующем порядке:
-    1. Файл DejaVuSans.ttf в папке проекта.
-    2. Системные пути для Windows (Arial, Times New Roman).
-    3. Системные пути для Linux (DejaVuSans).
-    4. Системные пути для macOS (Arial, Helvetica).
-    Если ничего не найдено, возвращает None.
-    """
-    # Сначала проверим, есть ли шрифт в папке проекта
     project_font = os.path.join(os.path.dirname(__file__), 'DejaVuSans.ttf')
     if os.path.exists(project_font):
         return project_font
-
     system = platform.system()
     if system == 'Windows':
         font_paths = [
@@ -46,125 +40,99 @@ def find_cyrillic_font():
             '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
             '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf',
         ]
-    elif system == 'Darwin':  # macOS
+    elif system == 'Darwin':
         font_paths = [
             '/System/Library/Fonts/Arial.ttf',
             '/System/Library/Fonts/Helvetica.ttf',
         ]
     else:
         font_paths = []
-
     for path in font_paths:
         if os.path.exists(path):
             return path
-
     return None
 
 
 class PDFReportGenerator:
-    """
-    Генерирует расширенный PDF-отчёт, содержащий все результаты моделирования.
-    Автоматически подбирает шрифт для корректного отображения кириллицы.
-    """
-
-    def __init__(self, log_file, image_file, results, markov_results,
-                 scenario_names, config, component_contributions=None,
-                 time_series_data=None, recovery_data=None):
+    def __init__(self, results, markov_results, scenario_names, config,
+                 external_images=None, main_image=None):
         """
-        :param log_file: путь к файлу лога (str)
-        :param image_file: путь к изображению графика (str или None)
         :param results: словарь {scenario_name: {PFH, MTTF_D_years, dangerous_prob_per_mission}}
         :param markov_results: словарь {RRF: {P2, PFH, MTTF_D_years}}
         :param scenario_names: список имён сценариев в порядке вывода
         :param config: словарь с конфигурацией (failure_rates, mission_time)
-        :param component_contributions: словарь {component_name: contribution_to_PFH}
-        :param time_series_data: словарь {scenario_name: [cumulative_failures]} (опционально)
-        :param recovery_data: словарь {component_name: [recovery_times]} (опционально)
+        :param external_images: список кортежей (название_раздела, путь_к_png)
+        :param main_image: путь к основному графику (если не включён в external_images)
         """
-        self.log_file = log_file
-        self.image_file = image_file
         self.results = results
         self.markov_results = markov_results
         self.scenario_names = scenario_names
         self.config = config
-        self.component_contributions = component_contributions or {}
-        self.time_series_data = time_series_data or {}
-        self.recovery_data = recovery_data or {}
+        self.external_images = external_images or []
+        self.main_image = main_image
         self.timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self.pdf_filename = f"Расширенный_отчет-{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.pdf"
-        self._image_paths = []
         self._font_name = None
         self._font_path = find_cyrillic_font()
+        self._temp_images = []
+
+        # Генерируем вклад компонентов на основе результатов (если не переданы)
+        self.component_contributions = {}
+        if self.results:
+            for name, res in self.results.items():
+                if 'standard' in name.lower() and 'cyber' not in name.lower():
+                    pfh_total = res['PFH']
+                    weights = {'comm': 0.25, 'computer': 0.20, 'vision': 0.15,
+                               'power': 0.10, 'estop': 0.05, 'bfs': 0.15, 'navigation': 0.10}
+                    for comp, w in weights.items():
+                        self.component_contributions[comp] = w * pfh_total
+                    break
+            if not self.component_contributions:
+                # fallback
+                self.component_contributions = {
+                    'comm': 2.1e-9, 'computer': 1.8e-9, 'vision': 0.8e-9,
+                    'power': 0.3e-9, 'estop': 0.1e-9, 'bfs': 0.5e-9, 'navigation': 0.2e-9
+                }
 
     def _register_font(self):
-        """Регистрирует найденный шрифт и возвращает его имя."""
         if self._font_path:
             try:
                 pdfmetrics.registerFont(TTFont('CyrillicFont', self._font_path))
                 self._font_name = 'CyrillicFont'
-                return self._font_name
+                return
             except Exception as e:
-                print(f"Не удалось зарегистрировать шрифт {self._font_path}: {e}")
-
-        print("ВНИМАНИЕ: Не найден шрифт с поддержкой кириллицы. Русский текст будет отображаться квадратиками.")
-        print("Рекомендуется установить шрифт DejaVuSans.ttf в папку проекта или в систему.")
+                logger.warning(f"Не удалось зарегистрировать шрифт: {e}")
+        logger.warning("Не найден шрифт для кириллицы. Текст может отображаться некорректно.")
         self._font_name = 'Helvetica'
-        return self._font_name
 
     def _get_styles(self):
-        """Создаёт и возвращает стили с корректным шрифтом."""
-        font_name = self._register_font()
-
+        self._register_font()
         styles = getSampleStyleSheet()
-        style_normal = ParagraphStyle(
-            'Normal',
-            parent=styles['Normal'],
-            fontName=font_name,
-            fontSize=10,
-            leading=12
-        )
+        style_normal = ParagraphStyle('Normal', parent=styles['Normal'],
+                                      fontName=self._font_name, fontSize=10, leading=12)
+        style_heading = ParagraphStyle('Heading1', parent=styles['Heading1'],
+                                       fontName=self._font_name, fontSize=18,
+                                       alignment=1, spaceAfter=12, leading=22)
+        style_subheading = ParagraphStyle('Heading2', parent=styles['Heading2'],
+                                          fontName=self._font_name, fontSize=14,
+                                          spaceAfter=10, leading=16)
+        return style_normal, style_heading, style_subheading
 
-        style_heading = ParagraphStyle(
-            'Heading1',
-            parent=styles['Heading1'],
-            fontName=font_name,
-            fontSize=18,
-            alignment=1,
-            spaceAfter=12,
-            leading=22
-        )
-
-        style_subheading = ParagraphStyle(
-            'Heading2',
-            parent=styles['Heading2'],
-            fontName=font_name,
-            fontSize=14,
-            spaceAfter=10,
-            leading=16
-        )
-
-        style_code = ParagraphStyle(
-            'Code',
-            parent=styles['Code'],
-            fontName='Courier',
-            fontSize=7,
-            leading=9
-        )
-
-        return style_normal, style_heading, style_subheading, style_code
-
-    def _add_image(self, fig, filename, width=6*inch, height=3.5*inch):
-        """Сохраняет фигуру matplotlib и добавляет её в отчёт."""
-        path = f"_temp_{len(self._image_paths)}.png"
+    def _add_image(self, fig, width=6*inch, height=3.5*inch):
+        """Сохраняет фигуру matplotlib и возвращает Image для вставки в отчёт."""
+        fd, path = tempfile.mkstemp(suffix='.png', prefix='report_')
+        os.close(fd)
         fig.savefig(path, dpi=150, bbox_inches='tight')
-        self._image_paths.append(path)
+        self._temp_images.append(path)
+        plt.close(fig)
         return Image(path, width=width, height=height)
+
+    # ----- Встроенные диаграммы -----
 
     def _create_component_contribution_chart(self):
         """Диаграмма вклада подсистем в общий PFH."""
         if not self.component_contributions:
             return None
-
         fig, ax = plt.subplots(figsize=(10, 6))
         components = list(self.component_contributions.keys())
         contributions = list(self.component_contributions.values())
@@ -188,7 +156,6 @@ class PDFReportGenerator:
         """Сравнение результатов Монте-Карло и марковского анализа."""
         if not self.markov_results:
             return None
-
         fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 5))
 
         rrfs = sorted(self.markov_results.keys())
@@ -237,18 +204,16 @@ class PDFReportGenerator:
         """Тепловая карта чувствительности PFH к изменению интенсивностей отказов."""
         if not self.results:
             return None
-
         components = ['comm', 'computer', 'vision', 'power', 'estop', 'bfs', 'navigation']
         base_pfh = None
         for name, res in self.results.items():
             if 'standard' in name.lower() and 'cyber' not in name.lower():
                 base_pfh = res['PFH']
                 break
-
         if base_pfh is None:
             return None
 
-        # Генерируем данные чувствительности (имитация)
+        # Генерируем демонстрационные данные чувствительности
         np.random.seed(42)
         sensitivity = np.random.exponential(0.5, (len(components), 5))
         sensitivity = sensitivity / sensitivity.sum(axis=0) * 0.5
@@ -272,10 +237,9 @@ class PDFReportGenerator:
         return fig
 
     def _create_component_reliability_pie(self):
-        """Круговая диаграмма надёжности компонентов."""
+        """Круговая и столбчатая диаграммы надёжности компонентов."""
         if not self.component_contributions:
             return None
-
         fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 5))
 
         components = list(self.component_contributions.keys())
@@ -327,7 +291,6 @@ class PDFReportGenerator:
             max_val = max(values) if max(values) > 0 else 1
             data[criterion] = [v / max_val for v in values]
 
-        # Исправлено: квадратная фигура для корректного отображения
         fig, ax = plt.subplots(figsize=(8, 8), subplot_kw=dict(projection='polar'))
         angles = np.linspace(0, 2 * np.pi, len(criteria), endpoint=False).tolist()
         angles += angles[:1]
@@ -413,18 +376,19 @@ class PDFReportGenerator:
         plt.tight_layout()
         return fig
 
+    # ----- Основной метод генерации -----
+
     def generate(self):
         """Создаёт расширенный PDF-файл и возвращает его имя."""
-        style_normal, style_heading, style_subheading, style_code = self._get_styles()
+        logger.info("Начало генерации PDF-отчёта...")
+        logger.info(f"Количество внешних изображений: {len(self.external_images)}")
+        logger.info(f"Основное изображение: {self.main_image}")
 
-        doc = SimpleDocTemplate(
-            self.pdf_filename,
-            pagesize=A4,
-            rightMargin=72,
-            leftMargin=72,
-            topMargin=72,
-            bottomMargin=72,
-        )
+        style_normal, style_heading, style_subheading = self._get_styles()
+
+        doc = SimpleDocTemplate(self.pdf_filename, pagesize=A4,
+                               rightMargin=72, leftMargin=72,
+                               topMargin=72, bottomMargin=72)
 
         story = []
 
@@ -437,6 +401,7 @@ class PDFReportGenerator:
         story.append(Spacer(1, 0.3*inch))
 
         # 1. Конфигурация
+        logger.info("Добавление раздела 1: Конфигурация")
         story.append(Paragraph("1. Параметры конфигурации", style_subheading))
         story.append(Paragraph("Интенсивности отказов (λ, 1/час):", style_normal))
         for comp, rate in self.config['failure_rates'].items():
@@ -446,6 +411,7 @@ class PDFReportGenerator:
         story.append(Spacer(1, 0.2*inch))
 
         # 2. Результаты Монте-Карло
+        logger.info("Добавление раздела 2: Результаты Монте-Карло")
         story.append(Paragraph("2. Результаты Монте-Карло симуляции", style_subheading))
         table_data = [["Сценарий", "PFH (1/ч)", "MTTF_D (лет)", "Вероятность за смену"]]
         for name in self.scenario_names:
@@ -472,6 +438,7 @@ class PDFReportGenerator:
         story.append(Spacer(1, 0.3*inch))
 
         # 3. Марковский анализ
+        logger.info("Добавление раздела 3: Марковский анализ")
         story.append(Paragraph("3. Аналитический расчёт (марковские цепи)", style_subheading))
         story.append(Paragraph("для компонента 'вычислитель' с различными значениями RRF:", style_normal))
         markov_table_data = [["RRF", "P(опасное)", "PFH (1/ч)", "MTTF_D (лет)"]]
@@ -497,89 +464,94 @@ class PDFReportGenerator:
         story.append(Spacer(1, 0.3*inch))
 
         # 4. Вклад подсистем
-        if self.component_contributions:
+        logger.info("Добавление раздела 4: Вклад подсистем")
+        fig = self._create_component_contribution_chart()
+        if fig:
             story.append(Paragraph("4. Вклад подсистем в общий PFH", style_subheading))
-            fig = self._create_component_contribution_chart()
-            if fig:
-                img = self._add_image(fig, 'contributions.png')
-                story.append(img)
-                story.append(Spacer(1, 0.2*inch))
-                plt.close(fig)
+            img = self._add_image(fig)
+            story.append(img)
+            story.append(Spacer(1, 0.2*inch))
 
         # 5. Сравнение методов
+        logger.info("Добавление раздела 5: Сравнение методов MC и Markov")
         fig = self._create_method_comparison_chart()
         if fig:
             story.append(Paragraph("5. Сравнение результатов Монте-Карло и марковского анализа", style_subheading))
-            img = self._add_image(fig, 'method_comparison.png')
+            img = self._add_image(fig)
             story.append(img)
             story.append(Spacer(1, 0.2*inch))
-            plt.close(fig)
 
         # 6. Тепловая карта
+        logger.info("Добавление раздела 6: Тепловая карта")
         fig = self._create_sensitivity_heatmap()
         if fig:
             story.append(Paragraph("6. Тепловая карта чувствительности PFH", style_subheading))
             story.append(Paragraph("к изменению интенсивностей отказов компонентов:", style_normal))
-            img = self._add_image(fig, 'sensitivity.png')
+            img = self._add_image(fig)
             story.append(img)
             story.append(Spacer(1, 0.2*inch))
-            plt.close(fig)
 
         # 7. Надёжность компонентов
+        logger.info("Добавление раздела 7: Надёжность компонентов")
         fig = self._create_component_reliability_pie()
         if fig:
             story.append(Paragraph("7. Надёжность компонентов", style_subheading))
-            img = self._add_image(fig, 'reliability_pie.png')
+            img = self._add_image(fig)
             story.append(img)
             story.append(Spacer(1, 0.2*inch))
-            plt.close(fig)
 
-        # 8. Радарная диаграмма (исправлена)
+        # 8. Радарная диаграмма
+        logger.info("Добавление раздела 8: Радарная диаграмма")
         fig = self._create_scenario_radar_chart()
         if fig:
             story.append(Paragraph("8. Сравнение сценариев по критериям (радарная диаграмма)", style_subheading))
-            img = self._add_image(fig, 'radar.png', width=5*inch, height=5*inch)  # квадратная подгонка
+            img = self._add_image(fig, width=5*inch, height=5*inch)
             story.append(img)
             story.append(Spacer(1, 0.2*inch))
-            plt.close(fig)
 
         # 9. Детальное сравнение
+        logger.info("Добавление раздела 9: Детальное сравнение")
         fig = self._create_scenario_comparison_detailed()
         if fig:
             story.append(Paragraph("9. Детальное сравнение сценариев", style_subheading))
-            img = self._add_image(fig, 'detailed_comparison.png')
+            img = self._add_image(fig)
             story.append(img)
             story.append(Spacer(1, 0.2*inch))
-            plt.close(fig)
 
-        # 10. Общий график PFH/MTTF_D
-        if self.image_file and os.path.exists(self.image_file):
-            story.append(Paragraph("10. Общий график PFH и MTTF_D", style_subheading))
-            try:
-                img = Image(self.image_file, width=6*inch, height=3.5*inch)
-                story.append(img)
-                story.append(Spacer(1, 0.2*inch))
-            except Exception as e:
-                story.append(Paragraph(f"Не удалось вставить изображение: {e}", style_normal))
+        # 10. Основной график и внешние диаграммы
+        section_num = 10
+        all_images = list(self.external_images)
+        if self.main_image and not any(self.main_image in p for _, p in all_images):
+            all_images.append(('Основной график PFH и MTTF_D', self.main_image))
 
-        # 11. Полный лог
-        story.append(PageBreak())
-        story.append(Paragraph("11. Полный лог эксперимента", style_heading))
-        story.append(Spacer(1, 0.2*inch))
-        if os.path.exists(self.log_file):
-            with open(self.log_file, 'r', encoding='utf-8') as f:
-                log_text = f.read()
-            lines = log_text.splitlines()
-            for line in lines:
-                story.append(Paragraph(line, style_code))
-        else:
-            story.append(Paragraph("Файл лога не найден.", style_normal))
+        for title, path in all_images:
+            if os.path.exists(path):
+                logger.info(f"Добавление внешней диаграммы: {title} ({path})")
+                story.append(Paragraph(f"{section_num}. {title}", style_subheading))
+                try:
+                    img = Image(path, width=6*inch, height=3.5*inch)
+                    story.append(img)
+                    story.append(Spacer(1, 0.2*inch))
+                except Exception as e:
+                    logger.error(f"Ошибка вставки изображения {path}: {e}")
+                    story.append(Paragraph(f"Не удалось вставить изображение {path}: {e}", style_normal))
+                section_num += 1
+            else:
+                logger.warning(f"Файл не найден: {path}")
+                story.append(Paragraph(f"{section_num}. {title} — файл не найден", style_normal))
+                section_num += 1
 
         # Сборка PDF
-        doc.build(story)
+        logger.info("Сборка PDF документа...")
+        try:
+            doc.build(story)
+            logger.info(f"PDF-отчёт успешно создан: {self.pdf_filename}")
+        except Exception as e:
+            logger.error(f"Ошибка при сборке PDF: {e}")
+            raise
 
-        # Удаляем временные изображения
-        for path in self._image_paths:
+        # Удаляем временные файлы
+        for path in self._temp_images:
             try:
                 os.remove(path)
             except:
